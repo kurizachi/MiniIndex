@@ -1,5 +1,5 @@
 //! Compact, deduplicated NTFS index with 64-bit character-mask prefiltering,
-//! binary disk cache, live USN Journal overlay, and smart path ranking.
+//! validated binary disk cache, hardlink-safe live USN Journal overlay, and smart path ranking.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -9,13 +9,18 @@ use std::path::Path;
 
 use crate::ntfs::{
     UsnEvent, VolumeHandle, NTFS_ROOT_FRN, USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE,
-    USN_REASON_RENAME_NEW_NAME,
+    USN_REASON_RENAME_NEW_NAME, USN_REASON_RENAME_OLD_NAME,
 };
 
 const CACHE_MAGIC: &[u8; 4] = b"MIDX";
 const CACHE_VERSION: u32 = 2;
 const FLAG_IS_DIR: u32 = 0x8000_0000;
 const NAME_ID_MASK: u32 = 0x7FFF_FFFF;
+
+const MAX_CACHE_ENTRIES: usize = 50_000_000;
+const MAX_CACHE_SPANS: usize = 50_000_000;
+const MAX_CACHE_NAMES_BYTES: usize = 1_000_000_000;
+const LIVE_COMPACT_THRESHOLD: usize = 2048;
 
 const NOISY_MARKERS: &[&str] = &[
     "\\windows\\winsxs\\",
@@ -31,7 +36,7 @@ const NOISY_MARKERS: &[&str] = &[
 ];
 
 /// Compact 16-byte MFT entry (48-bit FRN + 48-bit parent FRN + 31-bit name_id + 1-bit is_dir).
-/// Kept sorted by `frn` so parent lookups use O(log N) binary search with 0 bytes of HashMap RAM!
+/// Kept sorted by `frn` so parent lookups use O(log N) binary search with 0 bytes of HashMap RAM.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Entry {
@@ -87,7 +92,6 @@ pub struct NameSpan {
 
 #[derive(Clone)]
 struct LiveEntry {
-    parent_frn: u64,
     name: String,
     is_dir: bool,
 }
@@ -108,8 +112,11 @@ pub struct NtfsIndex {
     pub name_spans: Vec<NameSpan>,
     pub names: String,
 
-    /// Live USN Journal overlay (frn -> Some(updated) or None(deleted))
-    live: HashMap<u64, Option<LiveEntry>>,
+    /// Hardlink-safe live USN overlay keyed by `(frn, parent_frn)`.
+    /// `None` marks that specific link as deleted/moved away without touching sibling hardlinks.
+    live: HashMap<(u64, u64), Option<LiveEntry>>,
+    /// Directory-only live parent lookup (NTFS directories cannot have hardlinks).
+    live_dirs: HashMap<u64, Option<(String, u64)>>,
 }
 
 /// Compute a 64-bit character-presence bitmask for fast 1-cycle query prefiltering.
@@ -124,7 +131,7 @@ pub fn char_mask(s: &str) -> u64 {
             b'-' => 37,
             b'_' => 38,
             b' ' => 39,
-            0x80..=0xFF => 63, // non-ASCII (Cyrillic, etc.)
+            0x80..=0xFF => 63,
             _ => continue,
         };
         m |= 1u64 << bit;
@@ -132,8 +139,21 @@ pub fn char_mask(s: &str) -> u64 {
     m
 }
 
+/// Truncate a UTF-8 string to at most `max_bytes` on a valid UTF-8 character boundary.
+#[inline]
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 impl NtfsIndex {
-    /// Build a fresh index from the NTFS MFT with filename deduplication.
+    /// Build a fresh index from the raw NTFS `$MFT` with filename deduplication.
     pub fn build_from_volume(vol: &VolumeHandle, drive_letter: char) -> Result<Self, String> {
         let drive_letter = drive_letter.to_ascii_uppercase();
         let journal = vol.query_journal()?;
@@ -141,28 +161,30 @@ impl NtfsIndex {
         let mut entries = Vec::with_capacity(300_000);
         let mut name_spans = Vec::with_capacity(200_000);
         let mut names = String::with_capacity(16 * 1024 * 1024);
-        // Temporary interning map (dropped immediately after build -> 0 bytes runtime RAM!)
+        // Temporary interning map (dropped immediately after build -> 0 bytes runtime RAM)
         let mut intern: HashMap<String, u32> = HashMap::with_capacity(200_000);
 
         vol.scan_raw_mft(journal.next_usn, |frn, parent_frn, name, is_dir| {
-            // Skip volume root self-entry (`.`) and internal NTFS metadata entries ($MFT, $LogFile, $Extend, etc.)
             if frn == NTFS_ROOT_FRN {
                 return;
             }
-            if parent_frn == NTFS_ROOT_FRN && name.starts_with('$') && !name.eq_ignore_ascii_case("$Recycle.Bin") {
+            if parent_frn == NTFS_ROOT_FRN
+                && name.starts_with('$')
+                && !name.eq_ignore_ascii_case("$Recycle.Bin")
+            {
                 return;
             }
             if parent_frn < 24 && parent_frn != NTFS_ROOT_FRN {
                 return;
             }
 
-            let name_id = if let Some(&id) = intern.get(name) {
+            let truncated = truncate_utf8(name, u16::MAX as usize);
+            let name_id = if let Some(&id) = intern.get(truncated) {
                 id
             } else {
                 let id = name_spans.len() as u32;
                 let off = names.len() as u32;
-                let len = name.len().min(u16::MAX as usize) as u16;
-                let truncated = &name[..len as usize];
+                let len = truncated.len() as u16;
                 names.push_str(truncated);
                 name_spans.push(NameSpan {
                     mask: char_mask(truncated),
@@ -179,7 +201,6 @@ impl NtfsIndex {
 
         drop(intern);
 
-        // Sort by FRN so parent lookups are O(log N) binary search (usually already sorted)
         entries.sort_unstable_by_key(Entry::frn);
         entries.shrink_to_fit();
         name_spans.shrink_to_fit();
@@ -194,11 +215,11 @@ impl NtfsIndex {
             name_spans,
             names,
             live: HashMap::new(),
+            live_dirs: HashMap::new(),
         })
     }
 
     /// Load index from binary disk cache and catch up any missed USN Journal changes.
-    /// Returns `Ok(Some((index, usn_events_applied)))` if cache was valid, or `Ok(None)` if full rebuild is needed.
     pub fn load_cached_and_catchup(
         vol: &VolumeHandle,
         drive_letter: char,
@@ -231,28 +252,71 @@ impl NtfsIndex {
         Ok(Some((idx, applied)))
     }
 
-    /// Apply a single live USN Journal event into the overlay.
+    /// Apply a single live USN Journal event into the hardlink-safe overlay.
     pub fn apply_usn_event(&mut self, ev: UsnEvent) -> bool {
-        if (ev.reason & USN_REASON_FILE_DELETE) != 0 {
-            self.live.insert(ev.frn, None);
-            return true;
+        let mut changed = false;
+
+        if (ev.reason & (USN_REASON_FILE_DELETE | USN_REASON_RENAME_OLD_NAME)) != 0 {
+            self.live.insert((ev.frn, ev.parent_frn), None);
+            if ev.is_dir {
+                self.live_dirs.insert(ev.frn, None);
+            }
+            changed = true;
         }
         if (ev.reason & (USN_REASON_FILE_CREATE | USN_REASON_RENAME_NEW_NAME)) != 0 {
+            if ev.is_dir {
+                self.live_dirs.insert(ev.frn, Some((ev.name.clone(), ev.parent_frn)));
+            }
             self.live.insert(
-                ev.frn,
+                (ev.frn, ev.parent_frn),
                 Some(LiveEntry {
-                    parent_frn: ev.parent_frn,
                     name: ev.name,
                     is_dir: ev.is_dir,
                 }),
             );
-            return true;
+            changed = true;
         }
-        false
+
+        if self.live.len() >= LIVE_COMPACT_THRESHOLD {
+            self.compact_live();
+        }
+        changed
     }
 
-    /// Save index atomically to a compact binary cache file.
-    pub fn save_cache(&self, path: &Path) -> Result<(), String> {
+    /// Merge all pending live USN overlay changes into `entries` + `name_spans` + `names`.
+    /// Must be called before `save_cache` so newly created/renamed/deleted files are never lost!
+    pub fn compact_live(&mut self) {
+        if self.live.is_empty() {
+            return;
+        }
+        let live = std::mem::take(&mut self.live);
+        self.live_dirs.clear();
+
+        self.entries.retain(|e| !live.contains_key(&(e.frn(), e.parent_frn())));
+
+        for ((frn, parent_frn), entry_opt) in live {
+            let Some(le) = entry_opt else { continue };
+            let truncated = truncate_utf8(&le.name, u16::MAX as usize);
+            let name_id = self.name_spans.len() as u32;
+            let off = self.names.len() as u32;
+            let len = truncated.len() as u16;
+            self.names.push_str(truncated);
+            self.name_spans.push(NameSpan {
+                mask: char_mask(truncated),
+                off,
+                len,
+                _pad: 0,
+            });
+            self.entries.push(Entry::new(frn, parent_frn, name_id, le.is_dir));
+        }
+
+        self.entries.sort_unstable_by_key(Entry::frn);
+    }
+
+    /// Compact any live USN updates and save the index atomically to a binary cache file.
+    pub fn save_cache(&mut self, path: &Path) -> Result<(), String> {
+        self.compact_live();
+
         let tmp = path.with_extension("db.tmp");
         let file = File::create(&tmp).map_err(|e| format!("create cache: {e}"))?;
         let mut w = BufWriter::with_capacity(256 * 1024, file);
@@ -270,7 +334,6 @@ impl NtfsIndex {
         write_all(&mut w, &(self.name_spans.len() as u64).to_le_bytes())?;
         write_all(&mut w, &(self.names.len() as u64).to_le_bytes())?;
 
-        // Bulk write POD slices directly (fast ~30ms write)
         let entry_bytes = unsafe {
             core::slice::from_raw_parts(
                 self.entries.as_ptr() as *const u8,
@@ -296,6 +359,7 @@ impl NtfsIndex {
         Ok(())
     }
 
+    /// Load and fully validate a binary cache file so corrupt data never causes a runtime panic.
     pub fn load_cache(path: &Path) -> Result<Self, String> {
         let file = File::open(path).map_err(|e| format!("open cache: {e}"))?;
         let mut r = BufReader::with_capacity(256 * 1024, file);
@@ -310,11 +374,18 @@ impl NtfsIndex {
             return Err("unsupported cache version".into());
         }
         let drive_letter = hdr[8] as char;
+        if !drive_letter.is_ascii_alphabetic() {
+            return Err("invalid drive letter".into());
+        }
         let journal_id = u64::from_le_bytes(hdr[12..20].try_into().unwrap());
         let next_usn = i64::from_le_bytes(hdr[20..28].try_into().unwrap());
         let n_entries = u64::from_le_bytes(hdr[28..36].try_into().unwrap()) as usize;
         let n_spans = u64::from_le_bytes(hdr[36..44].try_into().unwrap()) as usize;
         let n_names = u64::from_le_bytes(hdr[44..52].try_into().unwrap()) as usize;
+
+        if n_entries > MAX_CACHE_ENTRIES || n_spans > MAX_CACHE_SPANS || n_names > MAX_CACHE_NAMES_BYTES {
+            return Err("cache header counts out of bounds".into());
+        }
 
         let mut entries = vec![Entry::new(0, 0, 0, false); n_entries];
         let entry_bytes = unsafe {
@@ -346,6 +417,28 @@ impl NtfsIndex {
         r.read_exact(&mut name_bytes).map_err(|e| format!("read names: {e}"))?;
         let names = String::from_utf8(name_bytes).map_err(|e| format!("utf8 names: {e}"))?;
 
+        // Validate every span (bounds + UTF-8 char boundaries) and every entry (name_id + FRN order)
+        for span in &name_spans {
+            let s = span.off as usize;
+            let Some(e) = s.checked_add(span.len as usize) else {
+                return Err("corrupt span overflow".into());
+            };
+            if names.get(s..e).is_none() {
+                return Err("corrupt span slice".into());
+            }
+        }
+        let mut prev_frn = 0u64;
+        for entry in &entries {
+            if (entry.name_id() as usize) >= n_spans {
+                return Err("corrupt entry name_id".into());
+            }
+            let frn = entry.frn();
+            if frn < prev_frn {
+                return Err("corrupt unsorted entries".into());
+            }
+            prev_frn = frn;
+        }
+
         Ok(Self {
             drive_letter,
             root_prefix: format!(r"{drive_letter}:\"),
@@ -355,6 +448,7 @@ impl NtfsIndex {
             name_spans,
             names,
             live: HashMap::new(),
+            live_dirs: HashMap::new(),
         })
     }
 
@@ -365,8 +459,8 @@ impl NtfsIndex {
     }
 
     fn lookup_parent(&self, frn: u64) -> Option<(&str, u64)> {
-        if let Some(ov) = self.live.get(&frn) {
-            return ov.as_ref().map(|e| (e.name.as_str(), e.parent_frn));
+        if let Some(ov) = self.live_dirs.get(&frn) {
+            return ov.as_ref().map(|(name, parent)| (name.as_str(), *parent));
         }
         let pos = self.entries.binary_search_by_key(&frn, Entry::frn).ok()?;
         let e = &self.entries[pos];
@@ -388,7 +482,6 @@ impl NtfsIndex {
                 cur = next_parent;
                 depth += 1;
             } else {
-                // Orphan record (parent directory deleted or skipped as internal NTFS metadata)
                 return None;
             }
         }
@@ -405,8 +498,8 @@ impl NtfsIndex {
 
     /// Fast 2-stage search:
     /// 1. Filter unique filenames using 64-bit `char_mask` and assign match tier (0=none, 1=sub, 2=prefix, 3=exact/stem).
-    /// 2. Scan compact `entries`. When `count_total == false` (daemon mode), collect up to 512 best-tier
-    ///    entry indices FIRST and only call `full_path()` on those (eliminates 400k-entry freeze on 1-2 char queries!).
+    /// 2. Scan compact `entries`. When `count_total == false` (daemon mode), collect up to 1024 best-tier
+    ///    entry indices first and only call `full_path()` on those.
     pub fn search(
         &self,
         query: &str,
@@ -423,7 +516,6 @@ impl NtfsIndex {
         let is_ascii = q_lower.is_ascii();
         let q_bytes = q_lower.as_bytes();
 
-        // Stage 1: match unique names into a compact tier byte slice (1 byte per unique name)
         let mut name_tiers = vec![0u8; self.name_spans.len()];
         let mut any_name_matched = false;
 
@@ -447,7 +539,6 @@ impl NtfsIndex {
         let mut total = 0usize;
         let mut candidates: Vec<SearchHit> = Vec::with_capacity(max_results.min(256) * 2);
 
-        // Stage 2: scan entries
         if any_name_matched {
             if count_total {
                 for e in &self.entries {
@@ -455,7 +546,7 @@ impl NtfsIndex {
                     if name_tiers[nid] == 0 {
                         continue;
                     }
-                    if self.live.contains_key(&e.frn()) {
+                    if self.live.contains_key(&(e.frn(), e.parent_frn())) {
                         continue;
                     }
                     let name = self.span_name(&self.name_spans[nid]);
@@ -473,15 +564,14 @@ impl NtfsIndex {
                     }
                 }
             } else {
-                // Fast daemon path: keep up to 512 best-tier indices without reconstructing 400k paths!
-                const FAST_CAP: usize = 512;
+                const FAST_CAP: usize = 1024;
                 let mut picked_exact: Vec<usize> = Vec::new();
                 let mut picked_prefix: Vec<usize> = Vec::new();
                 let mut picked_sub: Vec<usize> = Vec::new();
 
                 for (idx, e) in self.entries.iter().enumerate() {
                     let tier = name_tiers[e.name_id() as usize];
-                    if tier == 0 || self.live.contains_key(&e.frn()) {
+                    if tier == 0 || self.live.contains_key(&(e.frn(), e.parent_frn())) {
                         continue;
                     }
                     match tier {
@@ -528,11 +618,11 @@ impl NtfsIndex {
             }
         }
 
-        // Stage 3: check live USN overlay
-        for live_opt in self.live.values() {
+        // Stage 3: live USN overlay
+        for (&(_frn, parent_frn), live_opt) in &self.live {
             let Some(le) = live_opt else { continue };
             if match_tier(&le.name, &q_lower, is_ascii, q_bytes) > 0 {
-                let Some(path) = self.full_path(&le.name, le.parent_frn) else {
+                let Some(path) = self.full_path(&le.name, parent_frn) else {
                     continue;
                 };
                 total += 1;
@@ -606,15 +696,29 @@ fn rank_hit(
 
 #[inline]
 fn match_tier(name: &str, q_lower: &str, is_ascii: bool, q_bytes: &[u8]) -> u8 {
-    let matched = if is_ascii {
-        contains_ascii_ci(name.as_bytes(), q_bytes)
-    } else {
-        name.to_lowercase().contains(q_lower)
-    };
-    if !matched {
+    if is_ascii {
+        let nb = name.as_bytes();
+        if !contains_ascii_ci(nb, q_bytes) {
+            return 0;
+        }
+        if nb.eq_ignore_ascii_case(q_bytes) {
+            return 3;
+        }
+        if let Some(stem) = Path::new(name).file_stem().and_then(|s| s.to_str()) {
+            if stem.as_bytes().eq_ignore_ascii_case(q_bytes) {
+                return 3;
+            }
+        }
+        if nb.len() >= q_bytes.len() && nb[..q_bytes.len()].eq_ignore_ascii_case(q_bytes) {
+            return 2;
+        }
+        return 1;
+    }
+
+    let name_lower = name.to_lowercase();
+    if !name_lower.contains(q_lower) {
         return 0;
     }
-    let name_lower = name.to_lowercase();
     if name_lower == q_lower {
         return 3;
     }
@@ -654,6 +758,48 @@ fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
 mod tests {
     use super::*;
 
+    fn sample_index() -> NtfsIndex {
+        // Root (5) -> Windows (100), WinSxS (101)
+        // Hardlinked file FRN 200 exists in BOTH Windows (100) and WinSxS (101)
+        let mut names = String::new();
+        let mut spans = Vec::new();
+        let mut push_name = |s: &str| -> u32 {
+            let id = spans.len() as u32;
+            let off = names.len() as u32;
+            names.push_str(s);
+            spans.push(NameSpan {
+                mask: char_mask(s),
+                off,
+                len: s.len() as u16,
+                _pad: 0,
+            });
+            id
+        };
+        let n_win = push_name("Windows");
+        let n_sxs = push_name("WinSxS");
+        let n_exp = push_name("explorer.exe");
+
+        let mut entries = vec![
+            Entry::new(100, NTFS_ROOT_FRN, n_win, true),
+            Entry::new(101, 100, n_sxs, true),
+            Entry::new(200, 100, n_exp, false),
+            Entry::new(200, 101, n_exp, false),
+        ];
+        entries.sort_unstable_by_key(Entry::frn);
+
+        NtfsIndex {
+            drive_letter: 'C',
+            root_prefix: r"C:\".into(),
+            journal_id: 42,
+            next_usn: 1000,
+            entries,
+            name_spans: spans,
+            names,
+            live: HashMap::new(),
+            live_dirs: HashMap::new(),
+        }
+    }
+
     #[test]
     fn entry_packs_48bit_frn_and_flags() {
         let frn = 0x0000_ABCD_1234_5678u64;
@@ -673,5 +819,54 @@ mod tests {
         assert_eq!(h & q, q);
         let miss = char_mask("zzz");
         assert_ne!(h & miss, miss);
+    }
+
+    #[test]
+    fn hardlink_delete_preserves_sibling_and_compacts_into_cache() {
+        let mut idx = sample_index();
+
+        // Delete ONLY the WinSxS hardlink (frn=200, parent=101); C:\Windows\explorer.exe must remain!
+        idx.apply_usn_event(UsnEvent {
+            frn: 200,
+            parent_frn: 101,
+            reason: USN_REASON_FILE_DELETE,
+            is_dir: false,
+            name: "explorer.exe".into(),
+        });
+        // Add a brand-new file in C:\Windows
+        idx.apply_usn_event(UsnEvent {
+            frn: 300,
+            parent_frn: 100,
+            reason: USN_REASON_FILE_CREATE,
+            is_dir: false,
+            name: "new_tool.exe".into(),
+        });
+        idx.next_usn = 2000;
+
+        let (total_exp, hits_exp) = idx.search("explorer.exe", 10, "", true);
+        assert_eq!(total_exp, 1);
+        assert_eq!(hits_exp[0].path, r"C:\Windows\explorer.exe");
+
+        // Save to temp cache (must compact live updates!) and reload
+        let tmp_cache = std::env::temp_dir().join("mini_index_unit_test.db");
+        idx.save_cache(&tmp_cache).expect("save_cache");
+        let reloaded = NtfsIndex::load_cache(&tmp_cache).expect("load_cache");
+        let _ = fs::remove_file(&tmp_cache);
+
+        let (tot1, h1) = reloaded.search("explorer.exe", 10, "", true);
+        assert_eq!(tot1, 1);
+        assert_eq!(h1[0].path, r"C:\Windows\explorer.exe");
+
+        let (tot2, h2) = reloaded.search("new_tool.exe", 10, "", true);
+        assert_eq!(tot2, 1);
+        assert_eq!(h2[0].path, r"C:\Windows\new_tool.exe");
+    }
+
+    #[test]
+    fn load_cache_rejects_corrupted_file_without_panic() {
+        let bad = std::env::temp_dir().join("mini_index_corrupt_test.db");
+        let _ = fs::write(&bad, b"MIDX\x02\x00\x00\x00C\x00\x00\x00truncated");
+        assert!(NtfsIndex::load_cache(&bad).is_err());
+        let _ = fs::remove_file(&bad);
     }
 }

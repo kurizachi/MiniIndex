@@ -1,9 +1,11 @@
 [package]
 name = "mini-index"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
-description = "Ultra-lightweight headless NTFS MFT/USN indexer in zero-dependency Rust"
+description = "Ultra-lightweight headless NTFS MFT/USN file indexer in zero-dependency Rust"
 license = "MIT"
+keywords = ["windows", "ntfs", "mft", "usn", "search"]
+categories = ["os::windows-apis", "filesystem"]
 
 [profile.release]
 opt-level = "z"

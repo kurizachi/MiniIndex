@@ -2,7 +2,7 @@
 
 #![allow(non_snake_case, non_camel_case_types)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{c_void, OsStr, OsString};
 use std::mem::zeroed;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -98,7 +98,6 @@ extern "system" {
     fn GetMessageW(lpMsg: *mut MSG, hWnd: HWND, wMsgFilterMin: UINT, wMsgFilterMax: UINT) -> BOOL;
     fn TranslateMessage(lpMsg: *const MSG) -> BOOL;
     fn DispatchMessageW(lpMsg: *const MSG) -> LRESULT;
-    fn PostQuitMessage(nExitCode: i32);
     fn SetTimer(hWnd: HWND, nIDEvent: usize, uElapse: UINT, lpTimerFunc: *const c_void) -> usize;
     fn KillTimer(hWnd: HWND, uIDEvent: usize) -> BOOL;
     fn ChangeWindowMessageFilterEx(
@@ -126,6 +125,7 @@ pub struct EverythingResult {
 
 thread_local! {
     static REPLY: RefCell<Option<(usize, Vec<String>)>> = const { RefCell::new(None) };
+    static TIMED_OUT: Cell<bool> = const { Cell::new(false) };
 }
 
 unsafe extern "system" fn cmp_wnd_proc(
@@ -142,14 +142,13 @@ unsafe extern "system" fn cmp_wnd_proc(
                     let data = core::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
                     let parsed = parse_everything_list2(data);
                     REPLY.with(|r| *r.borrow_mut() = Some(parsed));
-                    PostQuitMessage(0);
                     return 1;
                 }
             }
         }
         WM_TIMER => {
             KillTimer(hwnd, 1);
-            PostQuitMessage(0);
+            TIMED_OUT.with(|t| t.set(true));
             return 0;
         }
         _ => {}
@@ -248,20 +247,21 @@ pub fn query_everything(query: &str, max_results: u32) -> Option<EverythingResul
         if hwnd.is_null() {
             return None;
         }
-        // Allow WM_COPYDATA from non-elevated Everything into our elevated process!
+        // Allow WM_COPYDATA from non-elevated Everything into our elevated process
         ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, null_mut());
 
         REPLY.with(|r| *r.borrow_mut() = None);
+        TIMED_OUT.with(|t| t.set(false));
 
         let q_wide = wide(query);
         let mut buf = Vec::with_capacity(28 + q_wide.len() * 2);
         buf.extend_from_slice(&(hwnd as usize as u32).to_le_bytes());
         buf.extend_from_slice(&IPC_TAG.to_le_bytes());
-        buf.extend_from_slice(&0u32.to_le_bytes()); // search_flags
-        buf.extend_from_slice(&0u32.to_le_bytes()); // offset
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
         buf.extend_from_slice(&max_results.to_le_bytes());
         buf.extend_from_slice(&EVERYTHING_IPC_QUERY2_REQUEST_FULL_PATH_AND_NAME.to_le_bytes());
-        buf.extend_from_slice(&0u32.to_le_bytes()); // default sort
+        buf.extend_from_slice(&0u32.to_le_bytes());
         for c in q_wide {
             buf.extend_from_slice(&c.to_le_bytes());
         }
@@ -283,16 +283,16 @@ pub fn query_everything(query: &str, max_results: u32) -> Option<EverythingResul
         );
 
         if sent != 0 && res != 0 {
-            let already = REPLY.with(|r| r.borrow().is_some());
-            if !already {
-                SetTimer(hwnd, 1, 1500, null());
-                let mut msg: MSG = zeroed();
-                while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
+            let mut msg: MSG = zeroed();
+            SetTimer(hwnd, 1, 1500, null());
+            while REPLY.with(|r| r.borrow().is_none()) && !TIMED_OUT.with(Cell::get) {
+                if GetMessageW(&mut msg, hwnd, 0, 0) <= 0 {
+                    break;
                 }
-                KillTimer(hwnd, 1);
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
             }
+            KillTimer(hwnd, 1);
         }
         DestroyWindow(hwnd);
     }

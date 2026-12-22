@@ -1,15 +1,16 @@
-//! Named Pipe server (`\\.\pipe\MiniIndex`) and Windows Service host for `MiniIndex`.
+//! Named Pipe server (`\\.\pipe\MiniIndex`), Ctrl+C console handler, and Windows Service host.
 
 #![allow(non_snake_case, non_camel_case_types)]
 
 use std::ffi::{c_void, OsStr};
-use std::mem::{size_of, zeroed};
+use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::index::NtfsIndex;
+use crate::ntfs::cancel_handle_io;
 
 pub const PIPE_NAME: &str = r"\\.\pipe\MiniIndex";
 const SERVICE_NAME: &str = "MiniIndex";
@@ -28,6 +29,7 @@ const PIPE_READMODE_BYTE: DWORD = 0x0000_0000;
 const PIPE_WAIT: DWORD = 0x0000_0000;
 const ERROR_PIPE_CONNECTED: DWORD = 535;
 const ERROR_BROKEN_PIPE: DWORD = 109;
+const ERROR_NO_DATA: DWORD = 232;
 const SDDL_REVISION_1: DWORD = 1;
 const GENERIC_READ: DWORD = 0x8000_0000;
 const GENERIC_WRITE: DWORD = 0x4000_0000;
@@ -109,6 +111,10 @@ extern "system" {
     fn CloseHandle(hObject: HANDLE) -> BOOL;
     fn GetLastError() -> DWORD;
     fn LocalFree(hMem: LPVOID) -> LPVOID;
+    fn SetConsoleCtrlHandler(
+        handler: Option<unsafe extern "system" fn(DWORD) -> BOOL>,
+        add: BOOL,
+    ) -> BOOL;
 }
 
 #[link(name = "advapi32")]
@@ -134,7 +140,29 @@ fn wide(s: &str) -> Vec<WCHAR> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
 
-/// Wake a blocked `ConnectNamedPipe` call so the server thread exits cleanly.
+/// Shared shutdown trigger used by both Ctrl+C (`--daemon`) and SCM (`--service`).
+#[derive(Clone)]
+pub struct ShutdownSignal {
+    pub stop: Arc<AtomicBool>,
+    pub watcher_vol_handle: Arc<AtomicUsize>,
+}
+
+impl ShutdownSignal {
+    pub fn new() -> Self {
+        Self {
+            stop: Arc::new(AtomicBool::new(false)),
+            watcher_vol_handle: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub fn trigger(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        cancel_handle_io(self.watcher_vol_handle.load(Ordering::SeqCst));
+        wake_pipe();
+    }
+}
+
+/// Wake a blocked `ConnectNamedPipe` call so the server exits cleanly.
 pub fn wake_pipe() {
     let name = wide(PIPE_NAME);
     unsafe {
@@ -150,6 +178,28 @@ pub fn wake_pipe() {
         if !h.is_null() && h != INVALID_HANDLE_VALUE {
             CloseHandle(h);
         }
+    }
+}
+
+static CTRL_SIGNAL: Mutex<Option<ShutdownSignal>> = Mutex::new(None);
+
+unsafe extern "system" fn console_ctrl_handler(_ctrl_type: DWORD) -> BOOL {
+    if let Ok(guard) = CTRL_SIGNAL.lock() {
+        if let Some(sig) = guard.as_ref() {
+            sig.trigger();
+            return 1;
+        }
+    }
+    0
+}
+
+/// Install a console Ctrl+C / Close handler so `--daemon` flushes `mini-index.db` cleanly on exit.
+pub fn install_console_ctrl_handler(signal: ShutdownSignal) {
+    if let Ok(mut guard) = CTRL_SIGNAL.lock() {
+        *guard = Some(signal);
+    }
+    unsafe {
+        SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
     }
 }
 
@@ -186,7 +236,7 @@ pub fn run_pipe_server(index: Arc<RwLock<NtfsIndex>>, stop: Arc<AtomicBool>) -> 
             pipe_w.as_ptr(),
             PIPE_ACCESS_DUPLEX,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-            4,
+            1,
             65536,
             4096,
             1000,
@@ -210,8 +260,12 @@ pub fn run_pipe_server(index: Arc<RwLock<NtfsIndex>>, stop: Arc<AtomicBool>) -> 
         let connected = unsafe { ConnectNamedPipe(pipe, null_mut()) };
         if connected == 0 {
             let err = unsafe { GetLastError() };
-            if err != ERROR_PIPE_CONNECTED {
+            if err == ERROR_NO_DATA {
+                unsafe { DisconnectNamedPipe(pipe) };
                 continue;
+            }
+            if err != ERROR_PIPE_CONNECTED {
+                break;
             }
         }
         if stop.load(Ordering::Relaxed) {
@@ -219,7 +273,6 @@ pub fn run_pipe_server(index: Arc<RwLock<NtfsIndex>>, stop: Arc<AtomicBool>) -> 
             break;
         }
 
-        // Read single request line (up to 4 KiB)
         let mut total_read = 0usize;
         while total_read < req_buf.len() {
             let mut n: DWORD = 0;
@@ -312,9 +365,9 @@ pub fn run_pipe_server(index: Arc<RwLock<NtfsIndex>>, stop: Arc<AtomicBool>) -> 
 
 // --- Windows Service Host ---
 struct ServiceCtx {
-    stop: Arc<AtomicBool>,
+    signal: ShutdownSignal,
     status_handle: usize,
-    entry: Option<fn(Arc<AtomicBool>)>,
+    entry: Option<fn(ShutdownSignal)>,
 }
 
 static SVC_CTX: Mutex<Option<ServiceCtx>> = Mutex::new(None);
@@ -339,18 +392,19 @@ fn set_service_state(handle: SERVICE_STATUS_HANDLE, state: DWORD, accepted: DWOR
 
 unsafe extern "system" fn service_ctrl_handler(control: DWORD) {
     if control == SERVICE_CONTROL_STOP || control == SERVICE_CONTROL_SHUTDOWN {
-        let handle = if let Ok(guard) = SVC_CTX.lock() {
+        let (handle, sig) = if let Ok(guard) = SVC_CTX.lock() {
             if let Some(ctx) = guard.as_ref() {
-                ctx.stop.store(true, Ordering::Relaxed);
-                ctx.status_handle as SERVICE_STATUS_HANDLE
+                (ctx.status_handle as SERVICE_STATUS_HANDLE, Some(ctx.signal.clone()))
             } else {
-                null_mut()
+                (null_mut(), None)
             }
         } else {
-            null_mut()
+            (null_mut(), None)
         };
         set_service_state(handle, SERVICE_STOP_PENDING, 0);
-        wake_pipe();
+        if let Some(s) = sig {
+            s.trigger();
+        }
     }
 }
 
@@ -361,10 +415,10 @@ unsafe extern "system" fn service_main(_argc: DWORD, _argv: *mut *mut WCHAR) {
         return;
     }
 
-    let (stop, entry) = if let Ok(mut guard) = SVC_CTX.lock() {
+    let (signal, entry) = if let Ok(mut guard) = SVC_CTX.lock() {
         if let Some(ctx) = guard.as_mut() {
             ctx.status_handle = handle as usize;
-            (ctx.stop.clone(), ctx.entry.take())
+            (ctx.signal.clone(), ctx.entry.take())
         } else {
             return;
         }
@@ -380,16 +434,16 @@ unsafe extern "system" fn service_main(_argc: DWORD, _argv: *mut *mut WCHAR) {
     );
 
     if let Some(f) = entry {
-        f(stop);
+        f(signal);
     }
 
     set_service_state(handle, SERVICE_STOPPED, 0);
 }
 
-pub fn run_as_windows_service(entry: fn(Arc<AtomicBool>)) -> Result<(), String> {
+pub fn run_as_windows_service(entry: fn(ShutdownSignal)) -> Result<(), String> {
     if let Ok(mut guard) = SVC_CTX.lock() {
         *guard = Some(ServiceCtx {
-            stop: Arc::new(AtomicBool::new(false)),
+            signal: ShutdownSignal::new(),
             status_handle: 0,
             entry: Some(entry),
         });
@@ -414,6 +468,5 @@ pub fn run_as_windows_service(entry: fn(Arc<AtomicBool>)) -> Result<(), String> 
             "StartServiceCtrlDispatcherW failed (error {err}). Use --daemon for console mode."
         ));
     }
-    let _ = zeroed::<SERVICE_STATUS>;
     Ok(())
 }

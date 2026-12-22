@@ -15,7 +15,7 @@ mod pipe;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::Instant;
@@ -24,6 +24,7 @@ use index::NtfsIndex;
 use ntfs::{
     VolumeHandle, USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE, USN_REASON_RENAME_NEW_NAME,
 };
+use pipe::ShutdownSignal;
 
 fn cache_path() -> PathBuf {
     std::env::current_exe()
@@ -40,13 +41,13 @@ fn load_or_build(drive: char, do_rebuild: bool) -> Result<(NtfsIndex, String, f6
         match NtfsIndex::load_cached_and_catchup(&vol, drive, &cpath) {
             Ok(Some((idx, caught_up))) => (idx, format!("cache + {caught_up} USN updates")),
             _ => {
-                let idx = NtfsIndex::build_from_volume(&vol, drive)?;
+                let mut idx = NtfsIndex::build_from_volume(&vol, drive)?;
                 let _ = idx.save_cache(&cpath);
                 (idx, "fresh MFT scan (saved cache)".to_string())
             }
         }
     } else {
-        let idx = NtfsIndex::build_from_volume(&vol, drive)?;
+        let mut idx = NtfsIndex::build_from_volume(&vol, drive)?;
         let _ = idx.save_cache(&cpath);
         (idx, "forced MFT rebuild (saved cache)".to_string())
     };
@@ -54,7 +55,7 @@ fn load_or_build(drive: char, do_rebuild: bool) -> Result<(NtfsIndex, String, f6
     Ok((idx, label, ms))
 }
 
-fn run_daemon(stop: Arc<AtomicBool>, print_logs: bool) {
+fn run_daemon(signal: ShutdownSignal, print_logs: bool) {
     let drive = 'C';
     let (idx, label, load_ms) = match load_or_build(drive, false) {
         Ok(v) => v,
@@ -87,14 +88,18 @@ fn run_daemon(stop: Arc<AtomicBool>, print_logs: bool) {
 
     let shared = Arc::new(RwLock::new(idx));
     let shared_watch = shared.clone();
-    let stop_watch = stop.clone();
+    let watch_sig = signal.clone();
 
     let watcher = thread::spawn(move || {
         let Ok(vol) = VolumeHandle::open(drive) else {
             return;
         };
+        watch_sig
+            .watcher_vol_handle
+            .store(vol.raw_handle(), Ordering::SeqCst);
+
         let mut usn = start_usn;
-        while !stop_watch.load(Ordering::Relaxed) {
+        while !watch_sig.stop.load(Ordering::SeqCst) {
             let mut batch = Vec::new();
             match vol.read_usn_changes(journal_id, usn, true, |ev| {
                 batch.push(ev);
@@ -113,24 +118,29 @@ fn run_daemon(stop: Arc<AtomicBool>, print_logs: bool) {
                 Err(_) => break,
             }
         }
+        watch_sig.watcher_vol_handle.store(0, Ordering::SeqCst);
     });
 
-    if let Err(e) = pipe::run_pipe_server(shared.clone(), stop.clone()) {
+    if let Err(e) = pipe::run_pipe_server(shared.clone(), signal.stop.clone()) {
         if print_logs {
             eprintln!("Pipe server error: {e}");
         }
     }
 
-    stop.store(true, Ordering::Relaxed);
+    // Cancel any blocking kernel DeviceIoControl on the watcher thread for instant clean shutdown
+    signal.trigger();
     let _ = watcher.join();
 
-    if let Ok(guard) = shared.read() {
+    if let Ok(mut guard) = shared.write() {
         let _ = guard.save_cache(&cache_path());
     };
+    if print_logs {
+        println!("Saved cache and exited cleanly.");
+    }
 }
 
-fn service_entry(stop: Arc<AtomicBool>) {
-    run_daemon(stop, false);
+fn service_entry(signal: ShutdownSignal) {
+    run_daemon(signal, false);
 }
 
 fn main() {
@@ -162,7 +172,9 @@ fn main() {
     }
 
     if do_daemon {
-        run_daemon(Arc::new(AtomicBool::new(false)), true);
+        let sig = ShutdownSignal::new();
+        pipe::install_console_ctrl_handler(sig.clone());
+        run_daemon(sig, true);
         return;
     }
 

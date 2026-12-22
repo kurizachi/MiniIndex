@@ -2,9 +2,9 @@
 
 #![allow(non_snake_case, non_camel_case_types)]
 
-use std::ffi::{c_void, OsStr, OsString};
+use std::ffi::{c_void, OsStr};
 use std::mem::size_of;
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
 
 pub type BOOL = i32;
@@ -21,6 +21,7 @@ const OPEN_EXISTING: DWORD = 3;
 const FILE_BEGIN: DWORD = 0;
 const FILE_ATTRIBUTE_DIRECTORY: DWORD = 0x0000_0010;
 const ERROR_HANDLE_EOF: DWORD = 38;
+const ERROR_OPERATION_ABORTED: DWORD = 995;
 
 const FSCTL_GET_NTFS_VOLUME_DATA: DWORD = 0x0009_0064;
 const FSCTL_QUERY_USN_JOURNAL: DWORD = 0x0009_00F4;
@@ -29,6 +30,7 @@ const FSCTL_READ_USN_JOURNAL: DWORD = 0x0009_00BB;
 
 pub const USN_REASON_FILE_CREATE: DWORD = 0x0000_0100;
 pub const USN_REASON_FILE_DELETE: DWORD = 0x0000_0200;
+pub const USN_REASON_RENAME_OLD_NAME: DWORD = 0x0000_1000;
 pub const USN_REASON_RENAME_NEW_NAME: DWORD = 0x0000_2000;
 
 pub const NTFS_ROOT_FRN: u64 = 0x0005;
@@ -125,6 +127,7 @@ extern "system" {
         lpBytesReturned: *mut DWORD,
         lpOverlapped: *mut c_void,
     ) -> BOOL;
+    fn CancelIoEx(hFile: HANDLE, lpOverlapped: *mut c_void) -> BOOL;
     fn SetFilePointerEx(
         hFile: HANDLE,
         liDistanceToMove: i64,
@@ -144,6 +147,28 @@ extern "system" {
 
 fn wide(s: &str) -> Vec<WCHAR> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// Decode UTF-16LE bytes directly into a reusable `String` buffer (0 heap allocations per record).
+#[inline]
+fn decode_utf16le_into(bytes: &[u8], out: &mut String) {
+    out.clear();
+    let iter = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]));
+    for ch in char::decode_utf16(iter) {
+        out.push(ch.unwrap_or(char::REPLACEMENT_CHARACTER));
+    }
+}
+
+/// Cancel a blocking `DeviceIoControl` (e.g. `FSCTL_READ_USN_JOURNAL`) on another thread
+/// so shutdown is instantaneous without polling timeouts.
+pub fn cancel_handle_io(raw_handle: usize) {
+    if raw_handle != 0 {
+        unsafe {
+            CancelIoEx(raw_handle as HANDLE, null_mut());
+        }
+    }
 }
 
 pub struct VolumeHandle(HANDLE);
@@ -170,6 +195,10 @@ impl VolumeHandle {
             ));
         }
         Ok(Self(h))
+    }
+
+    pub fn raw_handle(&self) -> usize {
+        self.0 as usize
     }
 
     pub fn query_journal(&self) -> Result<UsnJournalInfo, String> {
@@ -281,7 +310,7 @@ impl VolumeHandle {
         let target_chunk = 4 * 1024 * 1024;
         let chunk_size = (target_chunk / bpc).max(1) * bpc;
         let mut buf = vec![0u8; chunk_size];
-        let mut utf16 = Vec::with_capacity(260);
+        let mut name_buf = String::with_capacity(260);
         let mut rec_idx: u64 = 0;
         let mut total_bytes_parsed: u64 = 0;
 
@@ -311,7 +340,7 @@ impl VolumeHandle {
                         &mut buf[off..off + rec_size],
                         rec_idx,
                         bps,
-                        &mut utf16,
+                        &mut name_buf,
                         &mut on_record,
                     );
                     rec_idx += 1;
@@ -338,7 +367,7 @@ impl VolumeHandle {
             high_usn,
         };
         let mut buf = vec![0u8; 1024 * 1024];
-        let mut utf16 = Vec::with_capacity(260);
+        let mut name_buf = String::with_capacity(260);
 
         loop {
             let mut returned: DWORD = 0;
@@ -366,8 +395,8 @@ impl VolumeHandle {
             }
 
             let next_start = u64::from_le_bytes(buf[0..8].try_into().unwrap());
-            parse_usn_buffer(&buf[8..returned as usize], &mut utf16, |ev| {
-                on_record(ev.frn, ev.parent_frn, &ev.name, ev.is_dir);
+            parse_usn_buffer(&buf[8..returned as usize], &mut name_buf, |frn, parent_frn, _reason, is_dir, name| {
+                on_record(frn, parent_frn, name, is_dir);
             });
             med.start_file_reference_number = next_start;
         }
@@ -375,8 +404,8 @@ impl VolumeHandle {
     }
 
     /// Read USN Journal records starting at `start_usn`.
-    /// When `wait_for_changes` is `false`, returns immediately after draining all pending records.
-    /// When `wait_for_changes` is `true`, blocks in the kernel until at least one change arrives.
+    /// When `wait_for_changes` is `false`, drains all pending records immediately.
+    /// When `wait_for_changes` is `true`, blocks in the kernel until a change arrives or `cancel_handle_io` cancels it.
     pub fn read_usn_changes(
         &self,
         journal_id: u64,
@@ -386,13 +415,14 @@ impl VolumeHandle {
     ) -> Result<i64, String> {
         let mut next_usn = start_usn;
         let mut buf = vec![0u8; 64 * 1024];
-        let mut utf16 = Vec::with_capacity(260);
+        let mut name_buf = String::with_capacity(260);
 
         loop {
             let req = ReadUsnJournalDataV0 {
                 start_usn: next_usn,
                 reason_mask: USN_REASON_FILE_CREATE
                     | USN_REASON_FILE_DELETE
+                    | USN_REASON_RENAME_OLD_NAME
                     | USN_REASON_RENAME_NEW_NAME,
                 return_only_on_close: 0,
                 timeout: 0,
@@ -415,7 +445,7 @@ impl VolumeHandle {
             };
             if ok == 0 {
                 let err = unsafe { GetLastError() };
-                if err == ERROR_HANDLE_EOF {
+                if err == ERROR_HANDLE_EOF || err == ERROR_OPERATION_ABORTED {
                     break;
                 }
                 return Err(format!("FSCTL_READ_USN_JOURNAL failed (error {err})."));
@@ -425,7 +455,15 @@ impl VolumeHandle {
             }
 
             let new_next = i64::from_le_bytes(buf[0..8].try_into().unwrap());
-            parse_usn_buffer(&buf[8..returned as usize], &mut utf16, &mut on_event);
+            parse_usn_buffer(&buf[8..returned as usize], &mut name_buf, |frn, parent_frn, reason, is_dir, name| {
+                on_event(UsnEvent {
+                    frn,
+                    parent_frn,
+                    reason,
+                    is_dir,
+                    name: name.to_string(),
+                });
+            });
 
             if new_next == next_usn {
                 break;
@@ -527,7 +565,6 @@ pub fn decode_data_runs(run_bytes: &[u8]) -> Vec<(i64, u64)> {
         i += len_sz;
 
         if off_sz == 0 {
-            // Sparse run — skip
             continue;
         }
 
@@ -535,7 +572,6 @@ pub fn decode_data_runs(run_bytes: &[u8]) -> Vec<(i64, u64)> {
         for j in 0..off_sz {
             lcn_delta |= (run_bytes[i + j] as i64) << (j * 8);
         }
-        // Sign-extend from the highest bit of the `off_sz`-byte signed delta
         if (run_bytes[i + off_sz - 1] & 0x80) != 0 && off_sz < 8 {
             lcn_delta |= (-1i64) << (off_sz * 8);
         }
@@ -577,7 +613,7 @@ fn parse_mft_record(
     rec: &mut [u8],
     rec_idx: u64,
     bps: usize,
-    utf16: &mut Vec<u16>,
+    name_buf: &mut String,
     on_record: &mut impl FnMut(u64, u64, &str, bool),
 ) {
     if rec.len() < 48 || &rec[0..4] != b"FILE" {
@@ -585,7 +621,7 @@ fn parse_mft_record(
     }
     let flags = read_u16(rec, 0x16);
     if (flags & 0x0001) == 0 {
-        return; // unused / deleted record
+        return;
     }
     let is_dir = (flags & 0x0002) != 0;
 
@@ -618,12 +654,8 @@ fn parse_mft_record(
                     let name_len = val[64] as usize;
                     let name_bytes = name_len * 2;
                     if name_len > 0 && 66 + name_bytes <= val.len() {
-                        utf16.clear();
-                        for chunk in val[66..66 + name_bytes].chunks_exact(2) {
-                            utf16.push(u16::from_le_bytes([chunk[0], chunk[1]]));
-                        }
-                        let name = OsString::from_wide(utf16).to_string_lossy().into_owned();
-                        on_record(effective_frn, parent_frn, &name, is_dir);
+                        decode_utf16le_into(&val[66..66 + name_bytes], name_buf);
+                        on_record(effective_frn, parent_frn, name_buf.as_str(), is_dir);
                     }
                 }
             }
@@ -634,8 +666,8 @@ fn parse_mft_record(
 
 fn parse_usn_buffer(
     slice: &[u8],
-    utf16: &mut Vec<u16>,
-    mut on_event: impl FnMut(UsnEvent),
+    name_buf: &mut String,
+    mut on_event: impl FnMut(u64, u64, DWORD, bool, &str),
 ) {
     let mut offset = 0usize;
     let limit = slice.len();
@@ -648,18 +680,14 @@ fn parse_usn_buffer(
             let name_start = offset + rec.file_name_offset as usize;
             let name_bytes = rec.file_name_length as usize;
             if name_start + name_bytes <= limit && name_bytes % 2 == 0 {
-                utf16.clear();
-                for chunk in slice[name_start..name_start + name_bytes].chunks_exact(2) {
-                    utf16.push(u16::from_le_bytes([chunk[0], chunk[1]]));
-                }
-                let name = OsString::from_wide(utf16).to_string_lossy().into_owned();
-                on_event(UsnEvent {
-                    frn: rec.file_reference_number & FRN_INDEX_MASK,
-                    parent_frn: rec.parent_file_reference_number & FRN_INDEX_MASK,
-                    reason: rec.reason,
-                    is_dir: (rec.file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0,
-                    name,
-                });
+                decode_utf16le_into(&slice[name_start..name_start + name_bytes], name_buf);
+                on_event(
+                    rec.file_reference_number & FRN_INDEX_MASK,
+                    rec.parent_file_reference_number & FRN_INDEX_MASK,
+                    rec.reason,
+                    (rec.file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0,
+                    name_buf.as_str(),
+                );
             }
         }
         offset += rec.record_length as usize;
@@ -672,9 +700,6 @@ mod tests {
 
     #[test]
     fn decode_data_runs_positive_and_negative_deltas() {
-        // Run 1: len=0x10 (1 byte), off=+0x0C (1 byte) -> (12, 16)
-        // Run 2: len=0x0100 (2 bytes), off=-0x04 (1 byte = 0xFC) -> (8, 256)
-        // Terminator: 0x00
         let raw = [0x11, 0x10, 0x0C, 0x12, 0x00, 0x01, 0xFC, 0x00];
         let runs = decode_data_runs(&raw);
         assert_eq!(runs, vec![(12, 16), (8, 256)]);
@@ -683,20 +708,16 @@ mod tests {
     #[test]
     fn apply_fixup_restores_sector_end_bytes() {
         let mut rec = vec![0u8; 1024];
-        // USA at offset 48, count 3 (1 signature + 2 sectors)
         rec[4] = 48;
         rec[5] = 0;
         rec[6] = 3;
         rec[7] = 0;
-        // Signature = [0xAA, 0x55]
         rec[48] = 0xAA;
         rec[49] = 0x55;
-        // Saved original bytes for sector 1 and sector 2
         rec[50] = 0x11;
         rec[51] = 0x22;
         rec[52] = 0x33;
         rec[53] = 0x44;
-        // Sector tails stamped with signature
         rec[510] = 0xAA;
         rec[511] = 0x55;
         rec[1022] = 0xAA;
