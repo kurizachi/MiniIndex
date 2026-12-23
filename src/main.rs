@@ -2,18 +2,15 @@
 //!
 //! Usage:
 //!   mini-index.exe [queries...]            Load cache (or build MFT), catch up USN, run queries
-//!   mini-index.exe --compare [queries...]  Compare counts & paths side-by-side against Everything
 //!   mini-index.exe --watch                 Watch live NTFS creates/renames/deletes via USN Journal
 //!   mini-index.exe --daemon                Run Named Pipe server (\\.\pipe\MiniIndex) with live USN
 //!   mini-index.exe --service               Run as Windows Service (sc.exe create MiniIndex ...)
 //!   mini-index.exe --rebuild [queries...]  Force fresh MFT scan and overwrite disk cache
 
-mod compare;
 mod index;
 mod ntfs;
 mod pipe;
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
@@ -145,7 +142,6 @@ fn service_entry(signal: ShutdownSignal) {
 
 fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    let mut do_compare = false;
     let mut do_watch = false;
     let mut do_rebuild = false;
     let mut do_daemon = false;
@@ -154,7 +150,6 @@ fn main() {
 
     for arg in raw_args {
         match arg.as_str() {
-            "--compare" => do_compare = true,
             "--watch" => do_watch = true,
             "--rebuild" => do_rebuild = true,
             "--daemon" => do_daemon = true,
@@ -259,42 +254,6 @@ fn main() {
 
         println!("\n=== Query {:?} ===", q);
         println!("  MiniIndex : {:>6} matches in {:>6.2} ms", total, qms);
-
-        if do_compare {
-            match compare::query_everything(q, 200) {
-                Some(ev) => {
-                    println!(
-                        "  Everything: {:>6} matches in {:>6.2} ms",
-                        ev.total_items, ev.elapsed_ms
-                    );
-                    let ev_set: HashSet<String> =
-                        ev.paths.iter().map(|p| p.to_lowercase()).collect();
-                    let (_, all_ours) = idx.search(q, 2000, &user_profile_lower, true);
-                    let our_set: HashSet<String> =
-                        all_ours.iter().map(|h| h.path.to_lowercase()).collect();
-
-                    let in_both = ev_set.iter().filter(|p| our_set.contains(*p)).count();
-                    println!(
-                        "  Overlap   : {}/{} of Everything's top paths found in MiniIndex",
-                        in_both,
-                        ev_set.len()
-                    );
-                    let missing: Vec<&String> = ev
-                        .paths
-                        .iter()
-                        .filter(|p| !our_set.contains(&p.to_lowercase()))
-                        .take(5)
-                        .collect();
-                    if !missing.is_empty() {
-                        println!("  In Everything but not MiniIndex (sample):");
-                        for m in missing {
-                            println!("    - {m}");
-                        }
-                    }
-                }
-                None => println!("  Everything: IPC window not found (is Everything.exe running?)"),
-            }
-        }
 
         println!("  Top ranked results:");
         for h in hits.iter().take(8) {

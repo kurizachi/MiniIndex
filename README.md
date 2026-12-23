@@ -21,9 +21,6 @@ Designed as a tiny drop-in backend for [MiniSpotlight](https://github.com/kuriza
 # Load cache (or build MFT), catch up USN, and run queries
 mini-index.exe alacritty explorer.exe
 
-# Compare counts, latency, and exact path overlap against Everything IPC
-mini-index.exe --compare alacritty mini-spotlight explorer.exe
-
 # Run Named Pipe server (\\.\pipe\MiniIndex) with live USN updates
 mini-index.exe --daemon
 
@@ -60,11 +57,10 @@ The standalone binary is produced at `target/release/mini-index.exe` (~369 KB).
 
 ```text
 src/
-├── main.rs     # CLI modes (--daemon, --service, --compare, --watch, --rebuild)
+├── main.rs     # CLI modes (--daemon, --service, --watch, --rebuild)
 ├── ntfs.rs     # Raw NTFS $MFT parser, USA fixups, data runs & USN Journal reader
 ├── index.rs    # Deduplicated compact index, bitmask search, ranking & disk cache
-├── pipe.rs     # Named Pipe server (SDDL) & Windows Service Control Manager host
-└── compare.rs  # Ground-truth Everything WM_COPYDATA IPC comparator
+└── pipe.rs     # Named Pipe server (SDDL) & Windows Service Control Manager host
 ```
 
 ## License
