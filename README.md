@@ -2,7 +2,7 @@
 
 Ultra-lightweight headless NTFS `$MFT` / USN Journal file indexer written in **zero-dependency Rust** with Named Pipe IPC and Windows Service support.
 
-Designed as a tiny drop-in backend for [MiniSpotlight](https://github.com/kurizachi/MiniSpotlight), using roughly **3× less memory** than a full GUI indexer while keeping **100% hardlink parity**.
+Designed as a tiny drop-in backend for [MiniSpotlight](https://github.com/kurizachi/MiniSpotlight), keeping a minimal memory footprint (~35 MB index RAM for ~700,000 entries) with fast startup and live NTFS change tracking.
 
 ## Features
 
