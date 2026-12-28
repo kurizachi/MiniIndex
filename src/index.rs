@@ -206,7 +206,7 @@ impl NtfsIndex {
         name_spans.shrink_to_fit();
         names.shrink_to_fit();
 
-        Ok(Self {
+        let mut idx = Self {
             drive_letter,
             root_prefix: format!(r"{drive_letter}:\"),
             journal_id: journal.usn_journal_id,
@@ -216,7 +216,114 @@ impl NtfsIndex {
             names,
             live: HashMap::new(),
             live_dirs: HashMap::new(),
-        })
+        };
+        idx.prune_noisy();
+        Ok(idx)
+    }
+
+    /// Drops entries under huge noisy system/cache directories and re-compacts the name arena.
+    fn prune_noisy(&mut self) {
+        use std::collections::HashSet;
+        const PRUNE_NAMES: &[&str] = &[
+            "winsxs",
+            "servicing",
+            "driverstore",
+            "$recycle.bin",
+            "node_modules",
+            ".git",
+            "__pycache__",
+            "prefetch",
+        ];
+
+        // 1. Seed pruned directories by exact folder name (O(N), zero allocations for non-dirs)
+        let mut pruned: HashSet<u64> = HashSet::new();
+        for e in &self.entries {
+            if e.is_dir() {
+                let n = self.span_name(&self.name_spans[e.name_id() as usize]);
+                if PRUNE_NAMES.iter().any(|&p| n.eq_ignore_ascii_case(p)) {
+                    pruned.insert(e.frn());
+                }
+            }
+        }
+        // Also prune \.cargo\registry, \.cargo\git, \windows\installer, \appdata\local\temp, \appdata\local\packages
+        for e in &self.entries {
+            if !e.is_dir() {
+                continue;
+            }
+            let n = self.span_name(&self.name_spans[e.name_id() as usize]);
+            if n.eq_ignore_ascii_case("registry")
+                || n.eq_ignore_ascii_case("installer")
+                || n.eq_ignore_ascii_case("temp")
+                || n.eq_ignore_ascii_case("packages")
+            {
+                if let Some(p) = self.full_path(n, e.parent_frn()) {
+                    let low = p.to_ascii_lowercase();
+                    if low.ends_with("\\.cargo\\registry")
+                        || low.ends_with("\\windows\\installer")
+                        || low.ends_with("\\appdata\\local\\temp")
+                        || low.ends_with("\\appdata\\local\\packages")
+                    {
+                        pruned.insert(e.frn());
+                    }
+                }
+            }
+        }
+        if pruned.is_empty() {
+            return;
+        }
+
+        // 2. Iteratively propagate pruned status to nested subdirectories
+        loop {
+            let mut added = false;
+            for e in &self.entries {
+                if e.is_dir() && !pruned.contains(&e.frn()) && pruned.contains(&e.parent_frn()) {
+                    pruned.insert(e.frn());
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+
+        // 3. Keep only non-pruned entries and re-intern only surviving names
+        let mut new_entries = Vec::with_capacity(self.entries.len() / 2);
+        let mut new_spans = Vec::with_capacity(self.name_spans.len() / 2);
+        let mut new_names = String::with_capacity(self.names.len() / 2);
+        let mut remap: HashMap<u32, u32> = HashMap::with_capacity(self.name_spans.len() / 2);
+
+        for e in &self.entries {
+            if pruned.contains(&e.frn()) || pruned.contains(&e.parent_frn()) {
+                continue;
+            }
+            let old_id = e.name_id();
+            let new_id = if let Some(&id) = remap.get(&old_id) {
+                id
+            } else {
+                let s = self.span_name(&self.name_spans[old_id as usize]);
+                let id = new_spans.len() as u32;
+                let off = new_names.len() as u32;
+                let len = s.len() as u16;
+                let mask = self.name_spans[old_id as usize].mask;
+                new_names.push_str(s);
+                new_spans.push(NameSpan {
+                    mask,
+                    off,
+                    len,
+                    _pad: 0,
+                });
+                remap.insert(old_id, id);
+                id
+            };
+            new_entries.push(Entry::new(e.frn(), e.parent_frn(), new_id, e.is_dir()));
+        }
+
+        new_entries.shrink_to_fit();
+        new_spans.shrink_to_fit();
+        new_names.shrink_to_fit();
+        self.entries = new_entries;
+        self.name_spans = new_spans;
+        self.names = new_names;
     }
 
     /// Load index from binary disk cache and catch up any missed USN Journal changes.
